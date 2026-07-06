@@ -1,0 +1,353 @@
+;; avgtv_v7_general.mm2
+;; Generalized average Truth Value (TV) computation for any N.
+;; Uses sequential recursion to avoid concurrent accumulator updates.
+
+;; Global parameters
+(prior-alpha 1.0)
+(prior-beta  1.0)
+(default-k   800.0)
+
+;; Input TV data and Lisp nested list containing the TV IDs
+(tv tv1 0.8 0.9)
+(tv tv2 0.6 0.85)
+(tv tv3 0.7 0.95)
+(tvs (tv1 (tv2 (tv3 ()))))
+
+;; Per-TV conversions (fires in parallel for all TVs)
+
+;; 0-0 : confidence → count
+(exec (0 0)
+    (, (tv $id $m $c) (default-k $dk))
+    (O
+        (pure (tv-count $id $cnt) $cnt
+              (div_f64
+                (product_f64 (f64_from_string $dk) (f64_from_string $c))
+                (sub_f64 (f64_from_string 1.0) (f64_from_string $c))))
+    )
+)
+
+;; 0-1 : count → positive evidence
+(exec (0 1)
+    (, (tv $id $m $c) (tv-count $id $cnt))
+    (O
+        (pure (tv-pos $id $pos) $pos
+              (product_f64 (f64_from_string $m) $cnt))
+    )
+)
+
+;; 0-2 : pos + count → alpha, beta
+(exec (0 2)
+    (, (tv-pos $id $pos) (tv-count $id $cnt)
+       (prior-alpha $pa) (prior-beta $pb))
+    (O
+        (pure (tv-alpha $id $a) $a
+              (sum_f64 (f64_from_string $pa) $pos))
+        (pure (tv-beta  $id $b) $b
+              (sum_f64 (f64_from_string $pb) (sub_f64 $cnt $pos)))
+    )
+)
+
+;; 0-3 : alpha + beta → ab-sum
+(exec (0 3)
+    (, (tv-alpha $id $a) (tv-beta $id $b))
+    (O
+        (pure (tv-ab-sum $id $s) $s (sum_f64 $a $b))
+    )
+)
+
+;; 0-4 : alpha, beta, ab-sum → beta-mean, ab-product, ab-sq
+(exec (0 4)
+    (, (tv-alpha $id $a) (tv-beta $id $b) (tv-ab-sum $id $s))
+    (O
+        (pure (tv-beta-mean    $id $bm) $bm (div_f64 $a $s))
+        (pure (tv-ab-product   $id $p)  $p  (product_f64 $a $b))
+        (pure (tv-ab-sq        $id $sq) $sq (product_f64 $s $s))
+    )
+)
+
+;; 0-5 : ab-sq, ab-sum → denom-part
+(exec (0 5)
+    (, (tv-ab-sq $id $sq) (tv-ab-sum $id $s))
+    (O
+        (pure (tv-denom-part $id $dp) $dp
+              (product_f64 $sq (sum_f64 $s (f64_from_string 1.0))))
+    )
+)
+
+;; 0-6 : ab-product, denom-part → beta-var
+(exec (0 6)
+    (, (tv-ab-product $id $p) (tv-denom-part $id $dp))
+    (O
+        (pure (tv-beta-var $id $bv) $bv (div_f64 $p $dp))
+    )
+)
+
+;; Seed global accumulators and copy TV list pointers
+(exec (1 0)
+    (, (tvs $list))
+    (O
+        (pure (mean-sum  $ms) $ms (f64_from_string 0.0))
+        (pure (var-sum   $vs) $vs (f64_from_string 0.0))
+        (pure (tv-count-int $n) $n (i64_from_string 0))
+        (+ (pending-mean-tvs $list))
+        (+ (pending-var-tvs  $list))
+    )
+)
+
+;; Iterative mean accumulation (sequential, recursive)
+(exec (2 0)
+    (, (pending-mean-tvs ($head $tail))
+       (tv-beta-mean $head $bm)
+       (mean-sum $old)
+       (tv-count-int $n)
+       (exec (2 0) $p $t))
+    (O
+        (pure (mean-sum $new) $new (sum_f64 $old $bm))
+        (- (mean-sum $old))
+        (pure (tv-count-int $n1) $n1 (sum_i64 $n (i64_from_string 1)))
+        (- (tv-count-int $n))
+        (+ (pending-mean-tvs $tail))
+        (- (pending-mean-tvs ($head $tail)))
+        (+ (exec (2 0) $p $t))
+    )
+)
+
+;; Global mean division (uses falling_factorial)
+
+;; 3-0 : Compute float N using falling_factorial
+(exec (3 0)
+    (, (tv-count-int $n)
+       (pending-mean-tvs ()))
+    (O
+        (pure (tv-n-f64 $nf) $nf
+              (i64_as_f64 (falling_factorial $n (i64_from_string 1))))
+    )
+)
+
+;; 3-1 : Compute global-mean
+(exec (3 1)
+    (, (mean-sum $total)
+       (tv-n-f64 $n-f64)
+       (pending-mean-tvs ()))
+    (O
+        (pure (global-mean $mu) $mu
+              (div_f64 $total $n-f64))
+        (- (mean-sum $total))
+        (- (pending-mean-tvs ()))
+    )
+)
+
+;; Iterative variance accumulation (sequential, recursive)
+(exec (4 0)
+    (, (pending-var-tvs ($head $tail))
+       (tv-beta-mean $head $bm)
+       (tv-beta-var $head $bv)
+       (global-mean $mu)
+       (var-sum $old)
+       (exec (4 0) $p $t))
+    (O
+        (pure (var-sum $new) $new
+              (sum_f64 $old
+                       (sum_f64 $bv
+                                (product_f64 (sub_f64 $bm $mu)
+                                             (sub_f64 $bm $mu)))))
+        (- (var-sum $old))
+        (+ (pending-var-tvs $tail))
+        (- (pending-var-tvs ($head $tail)))
+        (+ (exec (4 0) $p $t))
+    )
+)
+
+;; Pooled variance division
+(exec (5 0)
+    (, (var-sum $total)
+       (tv-n-f64 $n-f64)
+       (tv-count-int $n)
+       (pending-var-tvs ()))
+    (O
+        (pure (pooled-var $pv) $pv
+              (div_f64 $total $n-f64))
+        (- (var-sum $total))
+        (- (pending-var-tvs ()))
+        (- (tv-n-f64 $n-f64))
+        (- (tv-count-int $n))
+    )
+)
+
+;; Statistical metrics and mode selection flags
+(exec (6 0)
+    (, (global-mean $mu) (pooled-var $pv))
+    (O
+        (pure (one-minus-mu $om) $om (sub_f64 (f64_from_string 1.0) $mu))
+    )
+)
+(exec (6 1)
+    (, (global-mean $mu) (pooled-var $pv) (one-minus-mu $om))
+    (O
+        (pure (mp $mp) $mp (product_f64 $mu $om))
+    )
+)
+(exec (6 2)
+    (, (mp $mp) (pooled-var $pv))
+    (O
+        (pure (k-effective $k) $k
+              (sub_f64 (div_f64 $mp $pv) (f64_from_string 1.0)))
+    )
+)
+
+(exec (6 3)
+    (, (global-mean $mu) (k-effective $k) (one-minus-mu $om))
+    (O
+        (pure (alpha $a) $a (product_f64 $mu $k))
+        (pure (beta  $b) $b (product_f64 $om $k))
+    )
+)
+
+(exec (6 4)
+    (, (alpha $a) (beta $b) (prior-alpha $pa) (prior-beta $pb))
+    (O
+        (pure (ab-total    $abt) $abt (sum_f64 $a $b))
+        (pure (prior-total $pt)  $pt
+              (sum_f64 (f64_from_string $pa) (f64_from_string $pb)))
+    )
+)
+(exec (6 5)
+    (, (ab-total $abt) (prior-total $pt))
+    (O
+        (pure (tv-count-out $cnt) $cnt (sub_f64 $abt $pt))
+    )
+)
+
+(exec (6 6)
+    (, (tv-count-out $cnt) (default-k $dk))
+    (O
+        (pure (confidence $conf) $conf
+              (div_f64 $cnt (sum_f64 $cnt (f64_from_string $dk))))
+    )
+)
+
+(exec (6 7)
+    (, (alpha $a) (beta $b))
+    (O
+        (pure (alpha-gt-1 $r) $r (gt_f64 $a (f64_from_string 1.0)))
+        (pure (beta-gt-1  $r) $r (gt_f64 $b (f64_from_string 1.0)))
+        (pure (alpha-le-1 $r) $r (le_f64 $a (f64_from_string 1.0)))
+        (pure (beta-le-1  $r) $r (le_f64 $b (f64_from_string 1.0)))
+        (pure (alpha-lt-1 $r) $r (lt_f64 $a (f64_from_string 1.0)))
+        (pure (beta-lt-1  $r) $r (lt_f64 $b (f64_from_string 1.0)))
+        (pure (beta-eq-1  $r) $r (eq_f64 $b (f64_from_string 1.0)))
+    )
+)
+
+;; Mode evaluation cases
+(exec (6 8)
+    (, (alpha-gt-1 true) (beta-gt-1 true))
+    (O (+ (mode-case case1)))
+)
+(exec (6 9)
+    (, (mode-case case1) (alpha $a) (beta $b))
+    (O
+        (pure (mode $m) $m
+              (div_f64 (sub_f64 $a (f64_from_string 1.0))
+                       (sub_f64 (sum_f64 $a $b) (f64_from_string 2.0))))
+        (- (mode-case case1))
+    )
+)
+
+(exec (6 8)
+    (, (alpha-le-1 true) (beta-gt-1 true))
+    (O (+ (mode-case case2)))
+)
+(exec (6 9)
+    (, (mode-case case2))
+    (O
+        (pure (mode $m) $m (f64_from_string 0.0))
+        (- (mode-case case2))
+    )
+)
+
+(exec (6 8)
+    (, (alpha-lt-1 true) (beta-eq-1 true))
+    (O (+ (mode-case case3)))
+)
+(exec (6 9)
+    (, (mode-case case3))
+    (O
+        (pure (mode $m) $m (f64_from_string 1.0))
+        (- (mode-case case3))
+    )
+)
+
+(exec (6 8)
+    (, (alpha-lt-1 true) (beta-lt-1 true))
+    (O (+ (mode-case case4)))
+)
+(exec (6 9)
+    (, (mode-case case4) (global-mean $mu))
+    (O
+        (+ (mode $mu))
+        (- (mode-case case4))
+    )
+)
+
+(exec (6 10)
+    (, (alpha $a) (beta $b)
+       (! (mode-case $_))
+       (! (mode $_)))
+    (O (+ (mode-case catchall)))
+)
+(exec (6 11)
+    (, (mode-case catchall))
+    (O
+        (pure (mode $m) $m (f64_from_string 1.0))
+        (- (mode-case catchall))
+    )
+)
+
+;; Packaging and printing final results
+(exec (7 0)
+    (, (mode $m) (confidence $c))
+    (O (+ (avrg-tv-result $m $c)))
+)
+
+(exec (8 0)
+    (, (avrg-tv-result $m $c))
+    (O
+        (pure (avrg-tv-mode-str $ms) $ms (f64_to_string $m))
+        (pure (avrg-tv-conf-str $cs) $cs (f64_to_string $c))
+    )
+)
+
+;; Cleanup intermediate values from the output space
+(exec (9 0) (, (tv-count $id $x)) (O (- (tv-count $id $x))))
+(exec (9 0) (, (tv-pos $id $x)) (O (- (tv-pos $id $x))))
+(exec (9 0) (, (tv-alpha $id $x)) (O (- (tv-alpha $id $x))))
+(exec (9 0) (, (tv-beta $id $x)) (O (- (tv-beta $id $x))))
+(exec (9 0) (, (tv-ab-sum $id $x)) (O (- (tv-ab-sum $id $x))))
+(exec (9 0) (, (tv-beta-mean $id $x)) (O (- (tv-beta-mean $id $x))))
+(exec (9 0) (, (tv-ab-product $id $x)) (O (- (tv-ab-product $id $x))))
+(exec (9 0) (, (tv-ab-sq $id $x)) (O (- (tv-ab-sq $id $x))))
+(exec (9 0) (, (tv-denom-part $id $x)) (O (- (tv-denom-part $id $x))))
+(exec (9 0) (, (tv-beta-var $id $x)) (O (- (tv-beta-var $id $x))))
+
+(exec (9 0) (, (global-mean $x)) (O (- (global-mean $x))))
+(exec (9 0) (, (pooled-var $x)) (O (- (pooled-var $x))))
+(exec (9 0) (, (one-minus-mu $x)) (O (- (one-minus-mu $x))))
+(exec (9 0) (, (mp $x)) (O (- (mp $x))))
+(exec (9 0) (, (k-effective $x)) (O (- (k-effective $x))))
+(exec (9 0) (, (alpha $x)) (O (- (alpha $x))))
+(exec (9 0) (, (beta $x)) (O (- (beta $x))))
+(exec (9 0) (, (ab-total $x)) (O (- (ab-total $x))))
+(exec (9 0) (, (prior-total $x)) (O (- (prior-total $x))))
+(exec (9 0) (, (tv-count-out $x)) (O (- (tv-count-out $x))))
+(exec (9 0) (, (confidence $x)) (O (- (confidence $x))))
+(exec (9 0) (, (mode $x)) (O (- (mode $x))))
+(exec (9 0) (, (mode-case $x)) (O (- (mode-case $x))))
+
+(exec (9 0) (, (beta-eq-1 $x)) (O (- (beta-eq-1 $x))))
+(exec (9 0) (, (beta-gt-1 $x)) (O (- (beta-gt-1 $x))))
+(exec (9 0) (, (beta-le-1 $x)) (O (- (beta-le-1 $x))))
+(exec (9 0) (, (beta-lt-1 $x)) (O (- (beta-lt-1 $x))))
+(exec (9 0) (, (alpha-gt-1 $x)) (O (- (alpha-gt-1 $x))))
+(exec (9 0) (, (alpha-le-1 $x)) (O (- (alpha-le-1 $x))))
+(exec (9 0) (, (alpha-lt-1 $x)) (O (- (alpha-lt-1 $x))))
